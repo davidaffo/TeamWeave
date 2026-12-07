@@ -23,7 +23,6 @@
   const twFormPreview = document.getElementById("tw-form-preview");
   const datasetSelect = document.getElementById("dataset-select");
   const datasetManager = document.getElementById("dataset-manager");
-  const deleteDatasetBtn = document.getElementById("delete-dataset-btn");
   const compareRow = document.getElementById("compare-row");
   const compareNote = document.getElementById("compare-note");
   const compareSelectA = document.getElementById("compare-a");
@@ -82,6 +81,10 @@
   );
 
   const playerSelections = new WeakMap();
+  let playerCompareMode = "datasets";
+  let playerCompareDatasetId = null;
+  let playerCompareName = null;
+  let playerCompareNames = [];
   const renderers = new Map();
   const datasets = [];
   let currentAnalysis = null;
@@ -150,14 +153,6 @@
 
   datasetSelect.addEventListener("change", () => {
     setCurrentDataset(datasetSelect.value);
-  });
-
-  deleteDatasetBtn.addEventListener("click", () => {
-    const dataset = getCurrentDataset();
-    if (!dataset) {
-      return;
-    }
-    removeDataset(dataset.id);
   });
 
   compareSelectA.addEventListener("change", () => {
@@ -315,7 +310,7 @@
       visibleDatasetIds.add(dataset.id);
       datasetCounter = Math.max(datasetCounter, datasets.length + 1);
       saveDatasets();
-      setCurrentDataset(dataset.id, { persist });
+      setCurrentDataset(dataset.id, { persist, includeInComparison: true });
     } catch (error) {
       setStatus(error.message, true);
     }
@@ -1427,7 +1422,7 @@
       setStatus("Dataset rimosso.", false);
       return;
     }
-    const nextId = datasets[0].id;
+    const nextId = datasets.some((dataset) => dataset.id === currentDatasetId) ? currentDatasetId : datasets[0].id;
     setCurrentDataset(nextId, { persist: false });
     setStatus("Dataset rimosso.", false);
   }
@@ -1549,15 +1544,24 @@
       orderGroup.appendChild(labelA);
       orderGroup.appendChild(labelB);
 
+      const removeButton = document.createElement("button");
+      removeButton.type = "button";
+      removeButton.className = "dataset-remove";
+      removeButton.setAttribute("aria-label", `Rimuovi dataset ${dataset.name}`);
+      removeButton.title = `Rimuovi dataset ${dataset.name}`;
+      removeButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      removeButton.addEventListener("click", () => removeDataset(dataset.id));
+
       row.appendChild(toggleLabel);
       row.appendChild(orderGroup);
+      row.appendChild(removeButton);
       list.appendChild(row);
     });
     datasetManager.appendChild(list);
   }
 
   function setCurrentDataset(id, options = {}) {
-    const { persist = true } = options;
+    const { persist = true, includeInComparison = false } = options;
     const visibleIds = getVisibleDatasetIds();
     let targetId = id;
     if (visibleIds.size && !visibleIds.has(targetId)) {
@@ -1571,6 +1575,9 @@
     currentDatasetId = dataset.id;
     currentAnalysis = dataset.analysis;
     updateDatasetControls();
+    if (includeInComparison && !IS_EXPORT_MODE) {
+      selectNewDatasetForComparison(dataset.id);
+    }
     if (!isRestoringDatasets) {
       saveDatasetState();
     }
@@ -1587,6 +1594,16 @@
       false
     );
     applyExportModeUI();
+  }
+
+  function selectNewDatasetForComparison(id) {
+    const visible = getVisibleDatasets();
+    if (visible.length < 2 || !visible.some(dataset => dataset.id === id)) return;
+    if (compareSelectA.value === id) {
+      compareSelectA.value = visible.find(dataset => dataset.id !== id).id;
+    }
+    compareSelectB.value = id;
+    updateDatasetManager();
   }
 
   function updateDatasetControls() {
@@ -1828,6 +1845,12 @@
     if (view === "confronto") {
       viewContainer.classList.remove("dual-view");
       viewContainer.appendChild(renderCompareSection());
+      return;
+    }
+
+    if (compareDatasets && view === "giocatrice") {
+      viewContainer.classList.remove("dual-view");
+      viewContainer.appendChild(renderPlayerComparison(compareDatasets));
       return;
     }
 
@@ -2172,9 +2195,46 @@
       panels.push(panel);
     });
     if (panels.length === 2 && view !== "giocatrice" && view !== "capitano") {
+      const legend = document.createElement("p");
+      legend.className = "note";
+      legend.textContent = "Le frecce nella vista B indicano la variazione rispetto ad A: verde per un miglioramento, rosso per un peggioramento. Le influenze sono confrontate per livello.";
+      panels[1].insertBefore(legend, panels[1].children[1] || null);
       highlightDifferences(panels[0], panels[1]);
       syncDualScroll(panels[0], panels[1]);
+      compareVisualSummaries(panels[0], panels[1]);
+      let syncingControls = false;
+      panels.forEach((panel, index) => {
+        panel.addEventListener("click", event => {
+          const button = event.target.closest(".team-category-filters button");
+          if (!button || syncingControls) return;
+          const matching = Array.from(panels[1 - index].querySelectorAll(".team-category-filters button"))
+            .find(candidate => candidate.textContent === button.textContent);
+          syncingControls = true;
+          if (matching && matching.getAttribute("aria-pressed") !== "true") matching.click();
+          syncingControls = false;
+          refreshDualComparison();
+        });
+        panel.addEventListener("input", event => {
+          if (!event.target.matches(".top-questions-controls input") || syncingControls) return;
+          const other = panels[1 - index].querySelector(".top-questions-controls input");
+          syncingControls = true;
+          if (other) {
+            other.value = event.target.value;
+            other.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          syncingControls = false;
+          refreshDualComparison();
+        });
+      });
     }
+  }
+
+  function refreshDualComparison() {
+    const panels = viewContainer.querySelectorAll(":scope > .view-panel");
+    if (panels.length !== 2) return;
+    panels[1].querySelectorAll(".player-delta, .comparison-network-note").forEach(el => el.remove());
+    highlightDifferences(panels[0], panels[1]);
+    compareVisualSummaries(panels[0], panels[1]);
   }
 
   function highlightDifferences(panelA, panelB) {
@@ -2182,7 +2242,7 @@
     const tablesB = Array.from(panelB.querySelectorAll("table"));
     const count = Math.min(tablesA.length, tablesB.length);
     for (let i = 0; i < count; i += 1) {
-      compareTables(tablesA[i], tablesB[i]);
+      compareTables(tablesA[i], tablesB[i], panelB.querySelector("h2")?.textContent || "");
     }
   }
 
@@ -2218,30 +2278,39 @@
     elB.setAttribute(key, "true");
   }
 
-  function compareTables(tableA, tableB) {
-    const rowsA = getTableDataRows(tableA);
-    const rowsB = getTableDataRows(tableB);
-    const rowCount = Math.min(rowsA.length, rowsB.length);
-    for (let r = 0; r < rowCount; r += 1) {
-      const cellsA = rowsA[r];
-      const cellsB = rowsB[r];
-      const cellCount = Math.min(cellsA.length, cellsB.length);
-      for (let c = 0; c < cellCount; c += 1) {
-        const cellA = cellsA[c];
-        const cellB = cellsB[c];
-        const valueA = parseCellValue(cellA);
-        const valueB = parseCellValue(cellB);
-        if (valueA !== null && valueB !== null) {
-          if (valueA !== valueB) {
-            markDiffCell(cellA, 0);
-            markDiffCell(cellB, valueB - valueA);
-          }
-        } else if (cellA.textContent.trim() !== cellB.textContent.trim()) {
-          markDiffCell(cellA, 0);
-          markDiffCell(cellB, 0);
-        }
-      }
-    }
+  function comparisonValue(cell) {
+    if (!cell) return null;
+    const text = cell.textContent.trim().replace(",", ".");
+    const levels = { assente: 0, bassa: 1, media: 2, alta: 3 };
+    if (Object.hasOwn(levels, text.toLowerCase())) return levels[text.toLowerCase()];
+    if (!/^-?\d+(?:\.\d+)?%?$/.test(text)) return null;
+    return Number.parseFloat(text);
+  }
+
+  function lowerComparisonIsBetter(label, context = "") {
+    return /negativ|antagonism|non ricambiat|(?:^|\s)[−-](?:\s|$|\s*\()/i.test(`${label} ${context}`);
+  }
+
+  function compareTables(tableA, tableB, context = "") {
+    const headersA = Array.from(tableA.querySelectorAll("thead tr:last-child th"), cell => cell.textContent.trim());
+    const headersB = Array.from(tableB.querySelectorAll("thead tr:last-child th"), cell => cell.textContent.trim());
+    const rowsA = new Map(Array.from(tableA.querySelectorAll("tbody tr, tfoot tr"), row => [row.querySelector("th")?.textContent.trim(), row]));
+    tableB.querySelectorAll("tbody tr, tfoot tr").forEach(rowB => {
+      const rowA = rowsA.get(rowB.querySelector("th")?.textContent.trim());
+      if (!rowA) return;
+      const cellsA = Array.from(rowA.querySelectorAll("td"));
+      const cellsB = Array.from(rowB.querySelectorAll("td"));
+      cellsB.forEach((cellB, index) => {
+        const header = headersB[index + 1] || "";
+        const oldIndex = headersA.length === headersB.length && headersA[index + 1] === header ? index : headersA.indexOf(header) - 1;
+        const cellA = cellsA[oldIndex];
+        const a = comparisonValue(cellA), b = comparisonValue(cellB);
+        if (a === null || b === null || a === b) return;
+        const ordinal = /^(assente|bassa|media|alta)$/i.test(cellB.textContent.trim());
+        const rowSign = header === "Numero ricevute" && cellsB[1]?.textContent.trim() === "−" ? "negativo" : "";
+        playerComparisonDelta(cellB, b - a, lowerComparisonIsBetter(header, `${context} ${rowSign}`), ordinal);
+      });
+    });
   }
 
   function getTableDataRows(table) {
@@ -3620,6 +3689,9 @@
     connections.forEach((row, index) => {
       const y = 40 + index * (height - 80) / Math.max(1, connections.length - 1);
       const line = svgElement("line", { x1: 220, y1: height / 2, x2: 500, y2: y, stroke: "#688d83", "stroke-width": 1 + row[metric] / maximum * 5 });
+      line.setAttribute("data-player-link", row.name);
+      line.setAttribute("data-value", row[metric]);
+      line.setAttribute("data-y", y + 5);
       line.appendChild(svgElement("title", {}, `${row.name}: ${row[metric]}`));
       svg.appendChild(line);
       svg.appendChild(svgElement("circle", { cx: 500, cy: y, r: 7, fill: "#688d83" }));
@@ -3631,7 +3703,251 @@
     return wrapper;
   }
 
-  function renderPlayerSection(analysis) {
+  function playerComparisonDelta(target, delta, lowerIsBetter, ordinal = false) {
+    if (!Number.isFinite(delta) || delta === 0) return;
+    const indicator = document.createElement("span");
+    const better = lowerIsBetter ? delta < 0 : delta > 0;
+    indicator.className = `player-delta ${better ? "player-delta-good" : "player-delta-bad"}`;
+    const direction = delta > 0 ? "▲" : "▼";
+    indicator.textContent = ordinal ? direction : `${direction} ${delta > 0 ? "+" : ""}${formatNumber(delta)}`;
+    indicator.setAttribute("aria-label", ordinal ? (better ? "Miglioramento della classificazione" : "Peggioramento della classificazione") : `${better ? "Miglioramento" : "Peggioramento"}: ${delta > 0 ? "+" : ""}${formatNumber(delta)}`);
+    target.appendChild(indicator);
+  }
+
+  function comparePlayerPanels(panelA, panelB) {
+    const cardsA = Array.from(panelA.querySelectorAll(".player-stats > div"));
+    const cardsB = Array.from(panelB.querySelectorAll(".player-stats > div"));
+    cardsB.forEach((card, index) => {
+      const previous = cardsA[index]?.querySelector("strong");
+      const current = card.querySelector("strong");
+      if (!previous || !current) return;
+      const label = card.querySelector("span").textContent;
+      const lower = /negative|negativi|antagonismo|non ricambiate/i.test(label);
+      playerComparisonDelta(card, Number(current.textContent.replace(",", ".")) - Number(previous.textContent.replace(",", ".")), lower);
+    });
+    const tablesA = Array.from(panelA.querySelectorAll(".player-table-wrap table"));
+    const tablesB = Array.from(panelB.querySelectorAll(".player-table-wrap table"));
+    tablesB.forEach((table, index) => { if (tablesA[index]) compareTables(tablesA[index], table); });
+    comparePlayerCharts(panelA, panelB);
+    syncDualScroll(panelA, panelB);
+  }
+
+  function comparePlayerCharts(panelA, panelB) {
+    const chartsA = Array.from(panelA.querySelectorAll(".player-chart"));
+    panelB.querySelectorAll(".player-chart").forEach(chartB => {
+      const title = chartB.querySelector("h3")?.textContent;
+      const chartA = chartsA.find(chart => chart.querySelector("h3")?.textContent === title);
+      if (!chartA) return;
+      const groupsA = new Map(Array.from(chartA.querySelectorAll(".player-bar-group"), group => [group.querySelector("strong")?.textContent, group]));
+      chartB.querySelectorAll(".player-bar-group").forEach(groupB => {
+        const groupA = groupsA.get(groupB.querySelector("strong")?.textContent);
+        if (!groupA) return;
+        const linesA = Array.from(groupA.querySelectorAll(".player-bar-line"));
+        groupB.querySelectorAll(".player-bar-line").forEach((line, index) => {
+          const before = linesA[index]?.querySelector("strong");
+          const after = line.querySelector("strong");
+          if (!before || !after) return;
+          const caption = line.querySelector("span")?.textContent || "";
+          playerComparisonDelta(after, Number(after.textContent.replace(",", ".")) - Number(before.textContent.replace(",", ".")), lowerComparisonIsBetter(`${title} ${caption}`));
+        });
+      });
+    });
+    const selectA = panelA.querySelector(".player-section select"), selectB = panelB.querySelector(".player-section select");
+    if (!selectA || !selectB || selectA.value !== selectB.value) return;
+    const graphB = panelB.querySelector(".player-network svg");
+    const metricLabel = selectB.options[selectB.selectedIndex]?.textContent || "";
+    const metricChartA = chartsA.find(chart => chart.querySelector("h3")?.textContent === metricLabel);
+    const metricChartB = Array.from(panelB.querySelectorAll(".player-chart")).find(chart => chart.querySelector("h3")?.textContent === metricLabel);
+    if (!metricChartA || !metricChartB) return;
+    const chartValues = chart => new Map(Array.from(chart.querySelectorAll(".player-bar-group"), group => [group.querySelector("strong")?.textContent, Number(group.querySelector(".player-bar-line strong")?.firstChild?.textContent.replace(",", "."))]));
+    const old = chartValues(metricChartA), current = chartValues(metricChartB);
+    const disappeared = [...current].filter(([name, value]) => value === 0 && old.get(name) > 0);
+    if (disappeared.length) {
+      const note = document.createElement("p"); note.className = "note comparison-network-note";
+      note.textContent = `Legami passati a zero: ${disappeared.map(([name]) => `${name} (${formatNumber(old.get(name))} → 0)`).join(", ")}.`;
+      panelB.querySelector(".player-network").appendChild(note);
+    }
+    if (!graphB) return;
+    graphB.querySelectorAll("[data-player-link]").forEach(el => {
+      const name = el.getAttribute("data-player-link");
+      if (!old.has(name)) return;
+      const delta = Number(el.getAttribute("data-value")) - old.get(name);
+      if (!delta) return;
+      const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      text.setAttribute("x", "690"); text.setAttribute("y", el.getAttribute("data-y"));
+      text.setAttribute("font-size", "14"); text.setAttribute("font-weight", "bold");
+      const better = lowerComparisonIsBetter(selectB.options[selectB.selectedIndex]?.textContent || "") ? delta < 0 : delta > 0;
+      text.setAttribute("fill", better ? "#176d3c" : "#ad2822");
+      text.setAttribute("class", "comparison-network-note");
+      text.textContent = `${delta > 0 ? "▲ +" : "▼ "}${formatNumber(delta)}`;
+      graphB.appendChild(text);
+    });
+  }
+
+  function compareVisualSummaries(panelA, panelB) {
+    const categoryA = panelA.querySelector('.team-category-filters [aria-pressed="true"]')?.textContent;
+    const categoryB = panelB.querySelector('.team-category-filters [aria-pressed="true"]')?.textContent;
+    if (categoryA !== categoryB) return;
+    const cardsA = new Map(Array.from(panelA.querySelectorAll(".summary-card"), card => [card.querySelector(".label")?.textContent, card]));
+    panelB.querySelectorAll(".summary-card").forEach(card => {
+      const label = card.querySelector(".label")?.textContent;
+      const before = cardsA.get(label)?.querySelector("strong"), after = card.querySelector("strong");
+      if (!before || !after) return;
+      const parse = el => { const match = el.textContent.match(/^(\d+)(?: passaggi)?$/); return match ? Number(match[1]) : null; };
+      const a = parse(before), b = parse(after);
+      if (a !== null && b !== null && label === "Senza scelte ricambiate") playerComparisonDelta(card, b - a, true);
+    });
+    const methodA = panelA.querySelectorAll(".summary-method p:first-of-type strong");
+    const methodB = panelB.querySelectorAll(".summary-method p:first-of-type strong");
+    methodB.forEach((value, index) => {
+      const a = comparisonValue(methodA[index]), b = comparisonValue(value);
+      if (a !== null && b !== null) playerComparisonDelta(value, b - a, false);
+    });
+    const listsA = new Map(Array.from(panelA.querySelectorAll(".top-questions-card"), card => [card.querySelector("h3")?.textContent.trim(), card]));
+    panelB.querySelectorAll(".top-questions-card").forEach(cardB => {
+      const cardA = listsA.get(cardB.querySelector("h3")?.textContent.trim());
+      if (!cardA) return;
+      const itemKey = item => `${item.closest(".top-questions-column")?.querySelector("h4")?.textContent || ""}::${item.querySelector("span")?.textContent}`;
+      const old = new Map(Array.from(cardA.querySelectorAll(".top-questions-item"), item => [itemKey(item), item]));
+      cardB.querySelectorAll(".top-questions-item").forEach(item => {
+        const previous = old.get(itemKey(item));
+        if (!previous) return;
+        const before = previous.querySelector(".top-questions-count"), after = item.querySelector(".top-questions-count");
+        const lower = Boolean(item.closest(".top-questions-negative")) || Boolean(cardB.closest(".top-questions-negative"));
+        playerComparisonDelta(after, Number(after.textContent) - Number(before.textContent), lower);
+      });
+    });
+    const canvasesA = Array.from(panelA.querySelectorAll("canvas"));
+    panelB.querySelectorAll("canvas").forEach((canvas, index) => {
+      const a = canvasesA[index]?._networkState, b = canvas._networkState;
+      if (!a || !b) return;
+      const key = (state, edge) => JSON.stringify(edge.map(i => state.nodes[i].name).sort());
+      const old = new Map(a.edges.map((edge, i) => [key(a, edge), a.strengths[i]]));
+      const current = new Map(b.edges.map((edge, i) => [key(b, edge), b.strengths[i]]));
+      const common = new Set(a.nodes.map(node => node.name).filter(name => b.nodes.some(node => node.name === name)));
+      b.edgeDeltas = b.edges.map((edge, i) => edge.every(n => common.has(b.nodes[n].name)) ? b.strengths[i] - (old.get(key(b, edge)) || 0) : 0);
+      const removed = a.edges.filter(edge => edge.every(n => common.has(a.nodes[n].name)) && !current.has(key(a, edge)));
+      const changes = b.edgeDeltas.filter(Boolean).length + removed.length;
+      const note = document.createElement("p"); note.className = "note comparison-network-note";
+      note.textContent = `Grafo B rispetto ad A: ${changes} legami cambiati. Blu: forza aumentata o legame nuovo; arancione: forza diminuita. ${removed.length ? `Legami scomparsi: ${removed.map(edge => edge.map(i => a.nodes[i].name).join(" – ")).join(", ")}.` : ""} Il colore indica la variazione, non un giudizio di valore.`;
+      canvas.parentElement.appendChild(note);
+      drawNetwork(canvas.getContext("2d"), b);
+    });
+  }
+
+  function renderPlayerComparison({ datasetA, datasetB }) {
+    const section = document.createElement("div");
+    const heading = document.createElement("h2");
+    heading.textContent = "Confronto schede giocatrice";
+    section.appendChild(heading);
+    const modeLabel = document.createElement("label");
+    modeLabel.className = "player-control";
+    modeLabel.appendChild(document.createTextNode("Tipo di confronto"));
+    const mode = document.createElement("select");
+    mode.add(new Option("Stessa giocatrice nei dataset A e B", "datasets"));
+    mode.add(new Option("Due giocatrici nello stesso dataset", "players"));
+    mode.value = playerCompareMode;
+    modeLabel.appendChild(mode);
+    section.appendChild(modeLabel);
+    const controls = document.createElement("div");
+    const panels = document.createElement("div");
+    panels.className = "dual-view";
+    const legend = document.createElement("p");
+    legend.className = "note";
+    legend.textContent = "Le variazioni nella scheda a destra sono calcolate rispetto a quella a sinistra. Verde: miglioramento; rosso: peggioramento. Le frecce indicano aumento o diminuzione.";
+    section.append(controls, legend, panels);
+
+    const addSelect = (labelText, values, selected, onChange) => {
+      const label = document.createElement("label");
+      label.className = "player-control";
+      label.appendChild(document.createTextNode(labelText));
+      const select = document.createElement("select");
+      values.forEach(([value, text]) => select.add(new Option(text, value)));
+      select.value = selected;
+      select.addEventListener("change", () => onChange(select.value));
+      label.appendChild(select);
+      controls.appendChild(label);
+    };
+    const addPanel = (dataset, name) => {
+      const panel = document.createElement("div");
+      panel.className = "view-panel";
+      const label = document.createElement("p");
+      label.className = "note";
+      label.textContent = dataset.name;
+      panel.appendChild(label);
+      if (dataset.analysis.names.includes(name)) {
+        panel.appendChild(renderPlayerSection(dataset.analysis, name));
+      } else {
+        const note = document.createElement("p");
+        note.className = "note";
+        note.textContent = `${name} non è presente in questo dataset.`;
+        panel.appendChild(note);
+      }
+      panels.appendChild(panel);
+    };
+    const render = () => {
+      controls.replaceChildren();
+      panels.replaceChildren();
+      if (playerCompareMode === "datasets") {
+        const names = [...new Set([...datasetA.analysis.names, ...datasetB.analysis.names])];
+        if (!names.includes(playerCompareName)) playerCompareName = names[0];
+        if (!names.length) return;
+        addSelect("Giocatrice", names.map((name) => [name, name]), playerCompareName, (value) => {
+          playerCompareName = value;
+          render();
+        });
+        addPanel(datasetA, playerCompareName);
+        addPanel(datasetB, playerCompareName);
+        if (datasetA.analysis.names.includes(playerCompareName) && datasetB.analysis.names.includes(playerCompareName)) {
+          comparePlayerPanels(panels.children[0], panels.children[1]);
+        }
+      } else {
+        const available = getVisibleDatasets();
+        if (!available.some((dataset) => dataset.id === playerCompareDatasetId)) playerCompareDatasetId = datasetA.id;
+        const dataset = available.find((entry) => entry.id === playerCompareDatasetId);
+        addSelect("Dataset", available.map((entry) => [entry.id, entry.name]), dataset.id, (value) => {
+          playerCompareDatasetId = value;
+          render();
+        });
+        const names = dataset.analysis.names;
+        if (!names.length) return;
+        [0, 1].forEach((index) => {
+          if (!names.includes(playerCompareNames[index])) playerCompareNames[index] = names[index] || names[0];
+          addSelect(`Giocatrice ${index + 1}`, names.map((name) => [name, name]), playerCompareNames[index], (value) => {
+            playerCompareNames[index] = value;
+            render();
+          });
+          addPanel(dataset, playerCompareNames[index]);
+        });
+        comparePlayerPanels(panels.children[0], panels.children[1]);
+      }
+    };
+    let syncingMetric = false;
+    panels.addEventListener("change", event => {
+      if (syncingMetric || panels.children.length !== 2 || !panels.children[0].querySelector(".player-section") || !panels.children[1].querySelector(".player-section")) return;
+      const sourcePanel = event.target.closest(".view-panel");
+      if (sourcePanel && event.target.matches(".player-section select")) {
+        const otherPanel = sourcePanel === panels.children[0] ? panels.children[1] : panels.children[0];
+        const other = otherPanel.querySelector(".player-section select");
+        if (other && other.value !== event.target.value) {
+          syncingMetric = true;
+          other.value = event.target.value;
+          other.dispatchEvent(new Event("change", { bubbles: true }));
+          syncingMetric = false;
+        }
+      }
+      panels.children[1].querySelectorAll(".player-delta, .comparison-network-note").forEach(el => el.remove());
+      comparePlayerPanels(panels.children[0], panels.children[1]);
+    });
+    mode.addEventListener("change", () => {
+      playerCompareMode = mode.value;
+      render();
+    });
+    render();
+    return section;
+  }
+
+  function renderPlayerSection(analysis, fixedName = null) {
     const section = document.createElement("div");
     section.className = "player-section";
     const heading = document.createElement("h2");
@@ -3643,9 +3959,9 @@
     control.appendChild(document.createTextNode("Giocatrice"));
     const select = document.createElement("select");
     analysis.names.forEach((name, index) => select.add(new Option(name, index)));
-    select.value = String(playerSelections.get(analysis) || 0);
+    select.value = String(fixedName === null ? (playerSelections.get(analysis) || 0) : analysis.names.indexOf(fixedName));
     control.appendChild(select);
-    section.appendChild(control);
+    if (fixedName === null) section.appendChild(control);
     const content = document.createElement("div");
     section.appendChild(content);
     const metrics = [
@@ -3658,7 +3974,7 @@
     let selectedMetric = metrics[0][0];
     const render = () => {
       const index = Number(select.value);
-      playerSelections.set(analysis, index);
+      if (fixedName === null) playerSelections.set(analysis, index);
       const details = getPlayerDetails(analysis, index);
       const summary = analysis.summaryRows[index];
       const classification = analysis.classifications[index];
@@ -4826,6 +5142,10 @@
         ctx.strokeStyle = interpolateBi(edgePalette, t);
       } else {
         ctx.strokeStyle = "rgba(0, 0, 0, 0.2)";
+      }
+      if (state.edgeDeltas?.[idx]) {
+        ctx.strokeStyle = state.edgeDeltas[idx] > 0 ? "#1769aa" : "#c06511";
+        ctx.lineWidth = 3.5;
       }
       ctx.beginPath();
       ctx.moveTo(nodes[i].x, nodes[i].y);
